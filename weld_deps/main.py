@@ -340,36 +340,68 @@ def internal_plugin(ctx: Context, opts: DepsConfig) -> Generator[None, None, Non
             log.info(f"A plugin has added the dependency {dep.id} version {dep.name}")
     resolved_deps.sort(key=lambda x: x.name)
 
-    # actual pack downloading + merging
     for dep in resolved_deps:
-        rp, dp = dep.download(ctx)
-        if rp:
-            if opts.merge_with_weld:
-                from smithed import weld
-
-                ctx.require(
-                    subproject_config(
-                        weld.toolchain.main.PackType.ASSETS, str(rp)
-                    )
-                )
-            else:
-                pack = ResourcePack(name=f"weld_dep_{dep.id}", path=str(rp))
-                remove_pack_png(pack)
-                ctx.assets.merge(pack)
-        if dp:
-            if opts.merge_with_weld:
-                from smithed import weld
-                ctx.require(
-                    subproject_config(
-                        weld.toolchain.main.PackType.DATA, str(dp)
-                    )
-                )
-            else:
-                pack = DataPack(name=f"weld_dep_{dep.id}", path=str(dp))
-                remove_pack_png(pack)
-                ctx.data.merge(pack)
+        merge_dep(ctx, opts, dep)
 
     ctx.meta.setdefault("weld_deps_resolved_deps", []).extend(resolved_deps)
+
+
+def merge_dep(ctx: Context, opts: DepsConfig, dep: ResolvedDep):
+    """Downloads a resolved dependency and merges it into the context."""
+    rp, dp = dep.download(ctx)
+    if rp:
+        if opts.merge_with_weld:
+            from smithed import weld
+
+            ctx.require(
+                subproject_config(weld.toolchain.main.PackType.ASSETS, str(rp))
+            )
+        else:
+            pack = ResourcePack(name=f"weld_dep_{dep.id}", path=str(rp))
+            remove_pack_png(pack)
+            ctx.assets.merge(pack)
+    if dp:
+        if opts.merge_with_weld:
+            from smithed import weld
+
+            ctx.require(subproject_config(weld.toolchain.main.PackType.DATA, str(dp)))
+        else:
+            pack = DataPack(name=f"weld_dep_{dep.id}", path=str(dp))
+            remove_pack_png(pack)
+            ctx.data.merge(pack)
+
+
+def merge_plugin_deps(ctx: Context) -> list[ResolvedDep]:
+    """Merges the dependencies that plugins registered after `weld_deps` ran.
+
+    `weld_deps` reads `plugin_deps` once, when it runs. A plugin that discovers
+    its dependencies later (e.g. while mecha compiles) calls this to merge the
+    ones that are still missing. It can be called several times: a dependency
+    that was already merged is never merged again.
+    """
+    opts = ctx.validate("weld_deps", DepsConfig)
+    if not opts.enabled:
+        return []
+    already: list[ResolvedDep] = ctx.meta.setdefault("weld_deps_resolved_deps", [])
+    known = {dep.id for dep in already}
+    for id, _ in opts.deps_dict():
+        known.add(id)
+    # `plugin_deps` of the options is a snapshot, the live list is in the meta
+    live = ctx.meta.get("weld_deps", {}).get("plugin_deps", [])
+    new: list[ResolvedDep] = []
+    for dep in live:
+        if not isinstance(dep, SmartDepOpts):
+            dep = SmartDepOpts.model_validate(dep)
+        if dep.id in known:
+            continue
+        known.add(dep.id)
+        opts.resolve(ctx, new, dep.id, dep)
+    new.sort(key=lambda x: x.name)
+    for dep in new:
+        log.info(f"A plugin has added the dependency {dep.id} version {dep.name}")
+        merge_dep(ctx, opts, dep)
+    already.extend(new)
+    return new
 
 
 def remove_pack_png(ctx: Context | Pack):
